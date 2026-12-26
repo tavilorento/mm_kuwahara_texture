@@ -179,7 +179,7 @@ mm_kuwahara_texture/        the add-on (this is what ends up in the zip)
 
 ## Development
 
-The repository root also holds the build and test tooling taken from the shared [blender-addon-kit](https://github.com/ziazarenda/blender-addon-kit):
+The repository root also holds the build and test tooling taken from the shared [blender-addon-kit](https://github.com/tavilorento/blender-addon-kit):
 
 ```text
 build.py        runs the tests, builds the zip, installs it into a temporary
