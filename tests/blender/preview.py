@@ -1,4 +1,4 @@
-# needs-window
+# Runs headlessly too: add-on operators call gpu.init() in background.
 # Runs Preview at several sizes in a row and compares it with the full filter.
 # Regression test: switching the preview size used to fail with "expected sequence size".
 import numpy as np

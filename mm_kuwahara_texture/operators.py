@@ -4,7 +4,9 @@
 
 import json
 import os
+import tempfile
 import traceback
+from pathlib import Path
 
 import bpy
 import gpu
@@ -15,7 +17,7 @@ from bpy_extras.io_utils import ExportHelper
 # bl_info is defined at the top of __init__.py before this module is imported.
 from . import bl_info
 from .engine import (prepare_pixels, source_texture, run_pipeline, preview_plan,
-                     image_rgba, write_lossless_rgba_png)
+                     image_rgba, write_lossless_rgba_png, replacement_file_mode)
 from .images import (source_problem, resolve_source, result_image, selected_image_nodes,
                      mark_generated, is_preview_of)
 
@@ -52,6 +54,11 @@ class MMK_OT_Filter(bpy.types.Operator):
     bl_description = 'Run the filter on the GPU and create a new image.'
     bl_options = {'REGISTER', 'UNDO'}
 
+    @classmethod
+    def poll(cls, context):
+        scene = getattr(context, 'scene', None)
+        return getattr(scene, 'mm_kuwahara', None) is not None
+
     def execute(self, context):
         settings = context.scene.mm_kuwahara
         source = resolve_source(context)
@@ -64,20 +71,23 @@ class MMK_OT_Filter(bpy.types.Operator):
         targets = []
         output = None
         wm = context.window_manager
-        viewport = gpu.state.viewport_get()
-        blend = gpu.state.blend_get()
-        depth = gpu.state.depth_test_get()
+        viewport = blend = depth = None
         try:
+            if bpy.app.background:
+                gpu.init()
+            viewport = gpu.state.viewport_get()
+            blend = gpu.state.blend_get()
+            depth = gpu.state.depth_test_get()
             res = int(settings.resolution)
             output_res = res if settings.export_resolution == 'SAME' else int(settings.export_resolution)
             wm.progress_begin(0, 4 + int(output_res != res))
             pixels = prepare_pixels(source)
-            capture = {'source': pixels.copy()} if settings.capture_buffers else {}
+            capture = {'source': pixels} if settings.capture_buffers else {}
             color = source_texture(pixels)
             def on_pass(index, texture):
                 if settings.capture_buffers and index < 4:
                     key = ('tensor','blur_x','blur_y','filtered')[index]
-                    capture[key] = np.array(texture.read(),dtype=np.float32).reshape(res,res,4).copy()
+                    capture[key] = np.array(texture.read(),dtype=np.float32).reshape(res,res,4)
                 wm.progress_update(index+1)
 
             tensor, _ = run_pipeline(color, res, output_res, settings, targets, on_pass=on_pass)
@@ -85,8 +95,9 @@ class MMK_OT_Filter(bpy.types.Operator):
             if not np.isfinite(values).all():
                 raise ValueError('The shader produced invalid values, so no image was created')
             # GPU/capture buffers above are top-first; Blender image.pixels
-            # expects bottom-first storage. Flip only the displayed output back.
-            values = np.flipud(values).copy()
+            # expects bottom-first storage. Reverse rows via a view and filter
+            # in place to avoid extra full-frame float32 temporaries.
+            values = values[::-1]
             output = bpy.data.images.new(source.name+'_MM_Kuwahara',
                 width=output_res,height=output_res,alpha=True,float_buffer=False)
             # Store the encoded result in a byte image tagged sRGB. Blender
@@ -98,7 +109,10 @@ class MMK_OT_Filter(bpy.types.Operator):
             # supplied Material Maker reference: truncate after scaling by 255.
             # Prequantize explicitly so Blender's round-to-nearest setter cannot
             # add the systematic +0/+1 byte difference.
-            values = np.floor(np.clip(values, 0.0, 1.0) * 255.0) / 255.0
+            np.clip(values, 0.0, 1.0, out=values)
+            values *= 255.0
+            np.floor(values, out=values)
+            values /= 255.0
             output.pixels.foreach_set(values.reshape(-1))
             output.update()
             output.use_fake_user = True
@@ -134,9 +148,12 @@ class MMK_OT_Filter(bpy.types.Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         finally:
-            gpu.state.viewport_set(*viewport)
-            gpu.state.blend_set(blend)
-            gpu.state.depth_test_set(depth)
+            if viewport is not None and viewport[2] > 0 and viewport[3] > 0:
+                gpu.state.viewport_set(*viewport)
+            if blend is not None:
+                gpu.state.blend_set(blend)
+            if depth is not None:
+                gpu.state.depth_test_set(depth)
             for target in reversed(targets):
                 target.free()
             wm.progress_end()
@@ -149,6 +166,11 @@ class MMK_OT_Preview(bpy.types.Operator):
                       'The preview image is temporary and the original stays unchanged')
     bl_options = {'REGISTER'}
 
+    @classmethod
+    def poll(cls, context):
+        scene = getattr(context, 'scene', None)
+        return getattr(scene, 'mm_kuwahara', None) is not None
+
     def execute(self, context):
         settings = context.scene.mm_kuwahara
         source = resolve_source(context)
@@ -160,10 +182,13 @@ class MMK_OT_Preview(bpy.types.Operator):
         preview = None
         created = False
         wm = context.window_manager
-        viewport = gpu.state.viewport_get()
-        blend = gpu.state.blend_get()
-        depth = gpu.state.depth_test_get()
+        viewport = blend = depth = None
         try:
+            if bpy.app.background:
+                gpu.init()
+            viewport = gpu.state.viewport_get()
+            blend = gpu.state.blend_get()
+            depth = gpu.state.depth_test_get()
             res = int(settings.resolution)
             crop, regions = preview_plan(res, int(settings.preview_size))
             color = source_texture(prepare_pixels(source))
@@ -206,9 +231,12 @@ class MMK_OT_Preview(bpy.types.Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         finally:
-            gpu.state.viewport_set(*viewport)
-            gpu.state.blend_set(blend)
-            gpu.state.depth_test_set(depth)
+            if viewport is not None and viewport[2] > 0 and viewport[3] > 0:
+                gpu.state.viewport_set(*viewport)
+            if blend is not None:
+                gpu.state.blend_set(blend)
+            if depth is not None:
+                gpu.state.depth_test_set(depth)
             for target in reversed(targets):
                 target.free()
 
@@ -271,8 +299,11 @@ class MMK_OT_ExportPNG(bpy.types.Operator, ExportHelper):
         try:
             # Byte images return normalized encoded bytes, not scene-linear RGB.
             # Recover those bytes exactly and change only row storage convention.
-            rgba = np.rint(np.clip(image_rgba(image),0,1)*255).astype(np.uint8)
-            rgba = np.flipud(rgba)
+            values = image_rgba(image)
+            np.clip(values, 0, 1, out=values)
+            values *= 255.0
+            np.rint(values, out=values)
+            rgba = np.flipud(values).astype(np.uint8)
             filepath = bpy.path.abspath(bpy.path.ensure_ext(self.filepath, '.png'))
             write_lossless_rgba_png(filepath, rgba, self.compression,
                                    srgb=image.colorspace_settings.name == 'sRGB')
@@ -297,11 +328,29 @@ class MMK_OT_SaveDiagnostics(bpy.types.Operator, ExportHelper):
         return bool(CAPTURED_BUFFERS)
 
     def execute(self, context):
+        if not self.filepath:
+            self.report({'ERROR'}, 'Choose an output path for the diagnostics NPZ')
+            return {'CANCELLED'}
+        temporary_path = None
         try:
-            np.savez_compressed(self.filepath, **CAPTURED_BUFFERS)
+            path = Path(bpy.path.abspath(bpy.path.ensure_ext(self.filepath, '.npz')))
+            mode = replacement_file_mode(path)
+            with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent,
+                    prefix='.mm-kuwahara-', suffix='.tmp', delete=False) as handle:
+                temporary_path = handle.name
+                np.savez_compressed(handle, **CAPTURED_BUFFERS)
+            os.chmod(temporary_path, mode)
+            os.replace(temporary_path, path)
+            temporary_path = None
         except Exception as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
         self.report({'INFO'}, 'Saved source, tensor, X/Y blur and filtered floats')
         return {'FINISHED'}
 

@@ -47,7 +47,7 @@ def delete(image, *generated):
 
 
 bpy = types.SimpleNamespace(data=types.SimpleNamespace(images=types.SimpleNamespace(get=images.get)))
-namespace = {"bpy": bpy}
+namespace = {"bpy": bpy, "MAX_SOURCE_SIZE": 8192, "MAX_SOURCE_PIXELS": 8192 * 8192}
 exec(source[start:], namespace)
 mark_generated, original_of, is_preview_of = (namespace[n] for n in ("mark_generated", "original_of", "is_preview_of"))
 source_problem, resolve_source = namespace["source_problem"], namespace["resolve_source"]

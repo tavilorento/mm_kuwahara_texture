@@ -1,5 +1,9 @@
-# needs-window
-# Runs the real GPU filter on tiny images. Needs a window and a working GPU.
+# Runs the real GPU filter on tiny images (works headlessly: operators call gpu.init()).
+import importlib
+import os
+import tempfile
+import types
+
 import numpy as np
 
 import bpy
@@ -112,6 +116,144 @@ else:
     check("float image is rejected with a clear message", False)
 
 check("rejected inputs create no output image", len(bpy.data.images) == before + 2)
+
+# --- safe poll(), pixel budget boundary, headless Preview ---------------------
+addon_module = os.environ.get("ADDON_MODULE", "mm_kuwahara_texture")
+ops_mod = importlib.import_module(addon_module + ".operators")
+images_mod = importlib.import_module(addon_module + ".images")
+FilterCls, PreviewCls = ops_mod.MMK_OT_Filter, ops_mod.MMK_OT_Preview
+check("filter/preview poll() safely return False without scene or settings",
+      FilterCls.poll(types.SimpleNamespace()) is False
+      and FilterCls.poll(types.SimpleNamespace(scene=types.SimpleNamespace())) is False
+      and PreviewCls.poll(types.SimpleNamespace()) is False
+      and PreviewCls.poll(types.SimpleNamespace(scene=types.SimpleNamespace())) is False)
+check("bpy.ops filter/preview poll() True when settings exist",
+      bool(bpy.ops.image.mm_kuwahara_filter.poll() and bpy.ops.image.mm_kuwahara_preview.poll()))
+
+
+class BudgetSource(dict):
+    has_data = True
+    source = "FILE"
+    is_float = False
+    channels = 4
+    alpha_mode = "STRAIGHT"
+    name = "budget_fake"
+    colorspace_settings = types.SimpleNamespace(name="sRGB")
+
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+
+    @property
+    def pixels(self):
+        raise AssertionError("pixel buffer must not be read for budget validation")
+
+
+images_before_budget = len(bpy.data.images)
+at_budget, over_budget = BudgetSource((8192, 8192)), BudgetSource((8193, 8193))
+check("8192x8192 boundary passes source_problem without reading pixels",
+      images_mod.source_problem(at_budget) is None)
+over_msg = images_mod.source_problem(over_budget) or ""
+check("8193x8193 fails source_problem with a clear budget message",
+      "too large" in over_msg and "8192" in over_msg)
+
+real_boundary = bpy.data.images.new("real_budget_8192", width=8192, height=8192,
+                                   alpha=True, float_buffer=False)
+try:
+    real_boundary.update()
+    check("real 8192x8192 Blender image passes source_problem",
+          images_mod.source_problem(real_boundary) is None)
+finally:
+    bpy.data.images.remove(real_boundary)
+
+# Patch module-level resolve_source so the real operator runs on BudgetSource
+# (a Python stand-in cannot be assigned to an Image PointerProperty).
+original_resolve = ops_mod.resolve_source
+ops_mod.resolve_source = lambda context: over_budget
+try:
+    try:
+        over_res = bpy.ops.image.mm_kuwahara_filter()
+    except RuntimeError as error:
+        check("Filter operator rejects oversized source with budget message",
+              "too large" in str(error) and "8192" in str(error))
+    else:
+        check("Filter operator rejects oversized source with budget message", False)
+finally:
+    ops_mod.resolve_source = original_resolve
+check("oversized source rejection creates no images", len(bpy.data.images) == images_before_budget)
+
+preview_src = make_source("headless_preview_src", noise)
+settings.image = preview_src
+settings.resolution = str(SIZE)
+settings.preview_size = "128"
+settings.capture_buffers = False
+check("Preview finishes safely in background",
+      bpy.ops.image.mm_kuwahara_preview() == {"FINISHED"})
+new_previews = [im for im in bpy.data.images if images_mod.is_preview_of(im, preview_src)]
+check("Preview produces one 128x128 preview image",
+      len(new_previews) == 1 and tuple(new_previews[0].size) == (128, 128))
+for im in new_previews:
+    bpy.data.images.remove(im)
+bpy.data.images.remove(preview_src)
+settings.image = None
+
+# --- SaveDiagnostics paths, permissions, atomic failure cleanup ---------------
+check("diagnostic buffers captured and SaveDiagnostics poll enabled",
+      bool(ops_mod.CAPTURED_BUFFERS) and bool(bpy.ops.image.mm_kuwahara_save_diagnostics.poll()))
+
+saved_buffers = {k: np.array(v) for k, v in ops_mod.CAPTURED_BUFFERS.items()}
+old_umask = os.umask(0o022)
+try:
+    with tempfile.TemporaryDirectory() as folder:
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "diag_host.blend"))
+
+        r = bpy.ops.image.mm_kuwahara_save_diagnostics(filepath="//diag_no_ext")
+        npz_path = os.path.join(folder, "diag_no_ext.npz")
+        check("SaveDiagnostics resolves // and adds missing .npz extension",
+              r == {"FINISHED"} and os.path.isfile(npz_path)
+              and not os.path.exists(os.path.join(folder, "diag_no_ext")))
+        check("new NPZ has mode 0o644 under umask 0o022",
+              (os.stat(npz_path).st_mode & 0o777) == 0o644)
+        with np.load(npz_path) as data:
+            check("saved NPZ contains all captured buffers matching memory",
+                  all(k in data for k in saved_buffers)
+                  and all(np.array_equal(data[k], saved_buffers[k]) for k in saved_buffers))
+
+        os.chmod(npz_path, 0o640)
+        r2 = bpy.ops.image.mm_kuwahara_save_diagnostics(filepath="//diag_no_ext.npz")
+        check("overwritten NPZ preserves existing 0o640 mode",
+              r2 == {"FINISHED"} and (os.stat(npz_path).st_mode & 0o777) == 0o640)
+
+        existing = os.path.join(folder, "existing.npz")
+        with open(existing, "wb") as handle:
+            handle.write(b"KEEP_EXISTING_CONTENT")
+        original_savez = np.savez_compressed
+
+        def failing_savez(file_handle, **kwargs):
+            file_handle.write(b"PARTIAL_GARBAGE")
+            raise RuntimeError("simulated npz write failure")
+
+        np.savez_compressed = failing_savez
+        failed_cleanly = False
+        try:
+            try:
+                fail_res = bpy.ops.image.mm_kuwahara_save_diagnostics(filepath=existing)
+                failed_cleanly = (fail_res == {"CANCELLED"})
+            except RuntimeError as error:
+                failed_cleanly = "simulated npz write failure" in str(error)
+        finally:
+            np.savez_compressed = original_savez
+
+        with open(existing, "rb") as handle:
+            untouched = handle.read() == b"KEEP_EXISTING_CONTENT"
+        leftover_temps = [n for n in os.listdir(folder)
+                          if n.endswith(".tmp") or n.startswith(".mm-kuwahara-")]
+        check("failed NPZ write reports failure cleanly", failed_cleanly)
+        check("failed NPZ write leaves existing destination untouched", untouched)
+        check("failed NPZ write leaves no temp files behind", not leftover_temps)
+finally:
+    os.umask(old_umask)
+    ops_mod.CAPTURED_BUFFERS.clear()
 
 # --- clean up what the test created
 settings.output_image = None

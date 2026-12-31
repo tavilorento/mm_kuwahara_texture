@@ -1,4 +1,4 @@
-# needs-window
+# Runs headlessly too: add-on operators call gpu.init() in background.
 # The pointer to the original must survive saving and reopening the .blend file.
 import importlib
 import os

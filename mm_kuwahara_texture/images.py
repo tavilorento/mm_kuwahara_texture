@@ -5,6 +5,9 @@
 
 import bpy
 
+MAX_SOURCE_SIZE = 8192
+MAX_SOURCE_PIXELS = MAX_SOURCE_SIZE * MAX_SOURCE_SIZE
+
 
 def is_filter_result(image):
     """True for a full result made by this add-on (not a preview)."""
@@ -43,6 +46,9 @@ def source_problem(source):
     width, height = source.size[:]
     if width != height:
         return 'Use a square image for matching Material Maker'
+    if width * height > MAX_SOURCE_PIXELS:
+        return (f'Source image is too large ({width} x {height} pixels); '
+                f'maximum is {MAX_SOURCE_SIZE} x {MAX_SOURCE_SIZE} pixels')
     # rna_Image_pixels_get returns normalized bytes for byte images;
     # it does NOT apply the sRGB-to-linear conversion. Float buffers follow
     # different rules; reject them until explicitly supported and tested.

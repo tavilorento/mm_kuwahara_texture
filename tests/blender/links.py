@@ -1,4 +1,4 @@
-# needs-window
+# Runs headlessly too: add-on operators call gpu.init() in background.
 # Result/preview links to their original: rename, delete, name reuse, and the
 # preview-resize swap that must keep material nodes pointing at the preview.
 import importlib
