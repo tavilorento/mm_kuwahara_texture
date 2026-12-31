@@ -49,6 +49,8 @@ def source_problem(source):
     if width * height > MAX_SOURCE_PIXELS:
         return (f'Source image is too large ({width} x {height} pixels); '
                 f'maximum is {MAX_SOURCE_SIZE} x {MAX_SOURCE_SIZE} pixels')
+    if getattr(source, 'alpha_mode', 'STRAIGHT') == 'PREMUL':
+        return 'Use Straight alpha for this first version'
     # rna_Image_pixels_get returns normalized bytes for byte images;
     # it does NOT apply the sRGB-to-linear conversion. Float buffers follow
     # different rules; reject them until explicitly supported and tested.
@@ -69,10 +71,12 @@ def resolve_source(context):
     again starts from the original, not from the result. Without an editor image (a
     script, or a test) the `image` property is used.
     """
-    image = getattr(context.space_data, 'image', None)
+    space = getattr(context, 'space_data', None)
+    image = getattr(space, 'image', None)
     if image is None:
-        settings = getattr(context.scene, 'mm_kuwahara', None)
-        return settings.image if settings else None
+        scene = getattr(context, 'scene', None)
+        settings = getattr(scene, 'mm_kuwahara', None)
+        return getattr(settings, 'image', None) if settings else None
     if image.get('mm_kuwahara_source') or image.get('mm_kuwahara_source_ref'):
         original = original_of(image)
         return original if original is not None else image   # source_problem() rejects it below
@@ -84,18 +88,21 @@ def result_image(context):
 
     A preview open in the editor gives None, so Export is off while one is shown.
     """
-    image = getattr(context.space_data, 'image', None)
+    space = getattr(context, 'space_data', None)
+    image = getattr(space, 'image', None)
     if image is not None and image.get('mm_kuwahara_preview'):
         return None
     if image is not None and image.get('mm_kuwahara_settings'):
         return image
-    settings = getattr(context.scene, 'mm_kuwahara', None)
-    return settings.output_image if settings else None
+    scene = getattr(context, 'scene', None)
+    settings = getattr(scene, 'mm_kuwahara', None)
+    return getattr(settings, 'output_image', None) if settings else None
 
 
 def selected_image_nodes(context):
     """The selected Image Texture nodes of the shader tree open in the Node Editor."""
-    tree = getattr(context.space_data, 'edit_tree', None)
+    space = getattr(context, 'space_data', None)
+    tree = getattr(space, 'edit_tree', None)
     if tree is None:
         return []
     return [node for node in tree.nodes if node.select and node.bl_idname == 'ShaderNodeTexImage']

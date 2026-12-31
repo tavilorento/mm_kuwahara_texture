@@ -198,8 +198,18 @@ bpy.data.images.remove(preview_src)
 settings.image = None
 
 # --- SaveDiagnostics paths, permissions, atomic failure cleanup ---------------
-check("diagnostic buffers captured and SaveDiagnostics poll enabled",
-      bool(ops_mod.CAPTURED_BUFFERS) and bool(bpy.ops.image.mm_kuwahara_save_diagnostics.poll()))
+# Populate fresh captures explicitly (the Preview test above toggled capture_buffers off).
+diag_src = make_source("noise_diag_src", noise)
+settings.image = diag_src
+settings.resolution = str(SIZE)
+settings.export_resolution = "SAME"
+settings.size = 2
+settings.capture_buffers = True
+check("Filter for SaveDiagnostics populates buffers",
+      bpy.ops.image.mm_kuwahara_filter() == {"FINISHED"} and bool(ops_mod.CAPTURED_BUFFERS))
+settings.image = None
+check("SaveDiagnostics poll enabled with captured buffers",
+      bool(bpy.ops.image.mm_kuwahara_save_diagnostics.poll()))
 
 saved_buffers = {k: np.array(v) for k, v in ops_mod.CAPTURED_BUFFERS.items()}
 old_umask = os.umask(0o022)
@@ -255,6 +265,153 @@ finally:
     os.umask(old_umask)
     ops_mod.CAPTURED_BUFFERS.clear()
 
+# --- work-budget guard before run_pipeline --------------------------------------
+check("workload_problem allows normal runs and rejects extreme combinations",
+      ops_mod.workload_problem(512, 6) is None and ops_mod.workload_problem(1024, 32) is None
+      and ops_mod.workload_problem(2048, 32) is not None and ops_mod.workload_problem(4096, 32) is not None)
+
+guard_src = make_source("guard_src", flat)
+settings.image = guard_src
+settings.resolution = "4096"
+settings.export_resolution = "SAME"
+settings.size = 32
+settings.output_image = None
+n_before_guard = len(bpy.data.images)
+try:
+    bpy.ops.image.mm_kuwahara_filter()
+except RuntimeError as error:
+    check("Filter fails fast on extreme workload with clear report",
+          "too large" in str(error) and "watchdog" in str(error))
+else:
+    check("Filter fails fast on extreme workload with clear report", False)
+check("workload rejection launches nothing and creates no images",
+      settings.output_image is None and len(bpy.data.images) == n_before_guard)
+settings.image = None
+settings.resolution = str(SIZE)
+settings.size = 2
+bpy.data.images.remove(guard_src)
+
+# --- PREMUL rejected in source_problem and Filter preflight ----------------------
+premul_src = make_source("premul_src", flat)
+premul_src.alpha_mode = "PREMUL"
+premul_msg = images_mod.source_problem(premul_src) or ""
+check("source_problem rejects PREMUL with Straight alpha message",
+      "Straight alpha" in premul_msg)
+settings.image = premul_src
+try:
+    bpy.ops.image.mm_kuwahara_filter()
+except RuntimeError as error:
+    check("Filter rejects PREMUL source cleanly", "Straight alpha" in str(error))
+else:
+    check("Filter rejects PREMUL source cleanly", False)
+settings.image = None
+bpy.data.images.remove(premul_src)
+
+# --- superseded Filter results drop use_fake_user (no permanent runaway bloat) ---
+reuse_src = make_source("reuse_src", flat)
+settings.image = reuse_src
+settings.resolution = str(SIZE)
+settings.export_resolution = "SAME"
+settings.size = 2
+settings.capture_buffers = False
+bpy.ops.image.mm_kuwahara_filter()
+first_result = settings.output_image
+check("new result keeps fake_user", bool(first_result.use_fake_user))
+bpy.ops.image.mm_kuwahara_filter()
+second_result = settings.output_image
+check("superseded result drops fake_user while latest result keeps it",
+      first_result != second_result and not first_result.use_fake_user and bool(second_result.use_fake_user))
+check("superseded result pixels remain available for existing users",
+      np.array_equal(pixels_of(first_result), pixels_of(second_result)))
+bpy.data.images.remove(second_result)
+bpy.data.images.remove(first_result)
+bpy.data.images.remove(reuse_src)
+settings.image = None
+settings.output_image = None
+
+# --- ExportPNG.poll channel guard, Panel UV guard, and real Image PNG roundtrip --
+ExportPNGCls = ops_mod.MMK_OT_ExportPNG
+
+
+class PollImage(dict):
+    has_data = True
+    is_float = False
+
+    def __init__(self, channels):
+        super().__init__(mm_kuwahara_settings="x")
+        self.channels = channels
+
+
+def poll_export_context(img):
+    return types.SimpleNamespace(space_data=types.SimpleNamespace(image=img))
+
+
+check("ExportPNG.poll rejects 3-channel images and accepts 4-channel images",
+      ExportPNGCls.poll(poll_export_context(PollImage(3))) is False
+      and ExportPNGCls.poll(poll_export_context(PollImage(4))) is True)
+check("ExportPNG.poll handles missing context attributes without raising",
+      ExportPNGCls.poll(types.SimpleNamespace()) is False
+      and ExportPNGCls.poll(types.SimpleNamespace(scene=None)) is False)
+
+panel_cls = importlib.import_module(addon_module + ".ui.image_editor").MMK_PT_Panel
+check("SpaceImageEditor has UV mode in Blender 5.x",
+      "UV" in bpy.types.SpaceImageEditor.bl_rna.properties["mode"].enum_items.keys())
+check("MMK_PT_Panel.poll excludes UV editor and allows VIEW",
+      panel_cls.poll(types.SimpleNamespace(space_data=types.SimpleNamespace(mode="UV"))) is False
+      and panel_cls.poll(types.SimpleNamespace(space_data=types.SimpleNamespace(mode="VIEW"))) is True
+      and panel_cls.poll(types.SimpleNamespace()) is True)
+
+import struct
+
+with tempfile.TemporaryDirectory() as folder:
+    rng_rt = np.random.default_rng(77)
+    byte_arr = rng_rt.integers(0, 256, (32, 32, 4), dtype=np.uint8)
+    for cs in ("sRGB", "Non-Color"):
+        rt_img = bpy.data.images.new(f"roundtrip_{cs}", width=32, height=32, alpha=True, float_buffer=False)
+        # Set colorspace and alpha_mode BEFORE writing pixels so Blender does not
+        # run an alpha-mode pixel conversion on the freshly written byte buffer.
+        rt_img.colorspace_settings.name = cs
+        rt_img.alpha_mode = "STRAIGHT"
+        rt_img.pixels.foreach_set(byte_arr.astype(np.float32).ravel() / np.float32(255.0))
+        rt_img.update()
+        settings.output_image = rt_img
+        png_path = os.path.join(folder, f"roundtrip_{cs}.png")
+        r_rt = bpy.ops.image.mm_kuwahara_export_png(filepath=png_path, compression=80, check_existing=False)
+
+        loaded = bpy.data.images.load(png_path, check_existing=False)
+        try:
+            w, h = loaded.size[:]
+            buf = np.empty(w * h * 4, dtype=np.float32)
+            loaded.pixels.foreach_get(buf)
+            decoded = np.rint(np.clip(buf.reshape(h, w, 4), 0, 1) * 255).astype(np.uint8)
+        finally:
+            bpy.data.images.remove(loaded)
+
+        data = open(png_path, "rb").read()
+        pos, kinds = 8, []
+        while pos < len(data):
+            (length,) = struct.unpack(">I", data[pos:pos + 4])
+            kinds.append(data[pos + 4:pos + 8])
+            pos += 12 + length
+        tags_ok = (b"sRGB" in kinds and b"gAMA" not in kinds) if cs == "sRGB" else (b"gAMA" in kinds and b"sRGB" not in kinds)
+        check(f"ExportPNG roundtrip ({cs}) decodes to exact source bytes with right tags",
+              r_rt == {"FINISHED"} and np.array_equal(decoded, byte_arr) and tags_ok)
+        bpy.data.images.remove(rt_img)
+settings.output_image = None
+
+# --- CAPTURED_BUFFERS cleared on capture_buffers toggle off and load handler ----
+pkg = importlib.import_module(addon_module)
+ops_mod.CAPTURED_BUFFERS.clear()
+ops_mod.CAPTURED_BUFFERS["dummy"] = np.array([1.0], dtype=np.float32)
+check("SaveDiagnostics.poll True while buffers present", bool(bpy.ops.image.mm_kuwahara_save_diagnostics.poll()))
+settings.capture_buffers = True
+settings.capture_buffers = False
+check("toggling capture_buffers off clears CAPTURED_BUFFERS and disables SaveDiagnostics",
+      len(ops_mod.CAPTURED_BUFFERS) == 0 and not bpy.ops.image.mm_kuwahara_save_diagnostics.poll())
+ops_mod.CAPTURED_BUFFERS["dummy2"] = np.array([2.0], dtype=np.float32)
+pkg._clear_captured_on_load(None)
+check("load_post callback clears CAPTURED_BUFFERS", len(ops_mod.CAPTURED_BUFFERS) == 0)
+
 # --- clean up what the test created
 settings.output_image = None
 settings.image = None
@@ -262,5 +419,53 @@ for image in list(bpy.data.images):
     if image.name.startswith(("flat", "edge", "noise", "tall", "floating")):
         image.use_fake_user = False
         bpy.data.images.remove(image)
+
+# --- register() partial-failure rollback, scoped pre-clean, idempotent unregister
+pkg.unregister()
+try:
+    ops_mod.CAPTURED_BUFFERS["before_unreg"] = np.array([1.0], dtype=np.float32)
+    pkg.unregister()
+    check("unregister clears CAPTURED_BUFFERS and removes Scene pointer and load handler",
+          len(ops_mod.CAPTURED_BUFFERS) == 0 and not hasattr(bpy.types.Scene, "mm_kuwahara")
+          and pkg._clear_captured_on_load not in bpy.app.handlers.load_post)
+
+    orig_register_class = bpy.utils.register_class
+    calls = {"n": 0}
+
+    def failing_register_class(cls):
+        calls["n"] += 1
+        result = orig_register_class(cls)
+        if calls["n"] == 4:
+            raise RuntimeError("injected partial register failure")
+        return result
+
+    bpy.utils.register_class = failing_register_class
+    raised_partial = False
+    try:
+        pkg.register()
+    except RuntimeError as error:
+        raised_partial = "injected partial register failure" in str(error)
+    finally:
+        bpy.utils.register_class = orig_register_class
+
+    check("partial register failure rolls back registered classes, Scene prop and handler",
+          raised_partial and not hasattr(bpy.types.Scene, "mm_kuwahara")
+          and all(not getattr(c, "is_registered", False) for c in pkg.CLASSES)
+          and pkg._clear_captured_on_load not in bpy.app.handlers.load_post)
+
+    pkg.unregister()
+    pkg.unregister()
+    check("double unregister after partial failure is idempotent",
+          all(not getattr(c, "is_registered", False) for c in pkg.CLASSES)
+          and not hasattr(bpy.types.Scene, "mm_kuwahara"))
+
+    pkg.register()
+    pkg.register()  # scoped pre-clean handles an already-registered instance
+    check("re-register (including repeated pre-clean) restores all classes and handler",
+          all(getattr(c, "is_registered", False) for c in pkg.CLASSES)
+          and hasattr(bpy.types.Scene, "mm_kuwahara")
+          and pkg._clear_captured_on_load in bpy.app.handlers.load_post)
+finally:
+    pkg.register()
 
 print(f"\nALL {checks} CHECKS PASSED")

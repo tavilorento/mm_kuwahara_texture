@@ -186,12 +186,28 @@ def image_rgba(image):
     return values.reshape(height,width,4)
 
 
+_WARNED_SET_UNIFORM = set()
+
+
+def _warn_set_uniform_once(method, name, exc):
+    key = (method, name, str(exc))
+    if key not in _WARNED_SET_UNIFORM:
+        _WARNED_SET_UNIFORM.add(key)
+        print(f"MM Kuwahara warning: {method}('{name}') failed: {exc}")
+
+
 def set_uniform(shader, method, name, value):
     """Set a shader uniform. Some drivers optimize unused uniforms out of each stage."""
     try:
-        getattr(shader,method)(name,value)
-    except ValueError:
-        pass
+        getattr(shader, method)(name, value)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        if 'not found' in msg or 'unknown' in msg or 'optimiz' in msg:
+            return
+        _warn_set_uniform_once(method, name, exc)
+    except TypeError as exc:
+        _warn_set_uniform_once(method, name, exc)
+        raise
 
 
 def prepare_pixels(source):

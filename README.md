@@ -102,6 +102,7 @@ The **Result** field lists only the images this add-on made, and no previews, so
 The source image must be:
 
 - **Square**: the same width and height.
+- **At most 8192 × 8192 pixels**: larger sources are rejected before their pixels are read.
 - **8 bits per channel**: ordinary JPEG and PNG files. Float images such as EXR and HDR are not supported yet.
 - **A single still image**: not tiled, a movie or a sequence.
 - **Using straight alpha**: premultiplied alpha is refused.
@@ -185,8 +186,11 @@ The repository root also holds the build and test tooling taken from the shared 
 build.py        runs the tests, builds the zip, installs it into a temporary
                 Blender profile and runs the Blender tests
 tests/plain/    run without Blender (Blender is replaced by stand-ins):
-                image_logic, shader_text, source_choice, preview_plan, node_pick
-tests/blender/  filter.py, runs the filter inside Blender
+                image_logic, shader_text, source_choice, source_limits,
+                generated_link, preview_plan, node_pick
+tests/blender/  filter.py, links.py, links_reload.py, preview.py — run inside Blender
+                (they also run headlessly: the add-on's operators call gpu.init()
+                automatically when bpy.app.background is True)
 .kit.json       records which files come from the kit
 ```
 

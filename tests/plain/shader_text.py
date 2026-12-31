@@ -81,14 +81,26 @@ for stage, expected in STAGE_HASHES.items():
     print("ok: fragment source of", stage, "is unchanged")
 
 # Windows line endings in a checkout must load the same text.
+# Simulate CRLF via monkeypatched read_bytes so the real tracked shader is never written.
 shader = ROOT / "mm_kuwahara_texture" / "shaders" / "blur.glsl"
 original = shader.read_bytes()
-shader.write_bytes(original.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+original_read_bytes = Path.read_bytes
+
+
+def fake_read_bytes(path_obj, *args, **kwargs):
+    data = original_read_bytes(path_obj, *args, **kwargs)
+    if path_obj.resolve() == shader.resolve():
+        return data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    return data
+
+
+Path.read_bytes = fake_read_bytes
 try:
     assert "\r" not in addon.engine.load_glsl("blur.glsl"), "CRLF is not normalized"
 finally:
-    shader.write_bytes(original)
-print("ok: CRLF checkouts load without carriage returns")
+    Path.read_bytes = original_read_bytes
+assert shader.read_bytes() == original, "blur.glsl on disk must not be modified"
+print("ok: CRLF checkouts load without carriage returns (source file untouched)")
 
 # Every shader file is used, and nothing else sits in the folder.
 used = set(FILES.values())

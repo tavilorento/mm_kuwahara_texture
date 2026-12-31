@@ -6,6 +6,12 @@ from bpy.props import PointerProperty, IntProperty, FloatProperty, EnumProperty,
 import bpy
 
 from .images import is_filter_result
+from .operators import CAPTURED_BUFFERS
+
+
+def _update_capture_buffers(self, context):
+    if not self.capture_buffers:
+        CAPTURED_BUFFERS.clear()
 
 
 class MMK_Settings(bpy.types.PropertyGroup):
@@ -16,6 +22,7 @@ class MMK_Settings(bpy.types.PropertyGroup):
     png_compression: IntProperty(name='PNG compression', default=80, min=0, max=100,
         description='Lossless compression: higher values usually save smaller files but take longer')
     capture_buffers: BoolProperty(name='Capture diagnostic buffers', default=False,
+        update=_update_capture_buffers,
         description='Keep the raw float results of every pass in memory so they can be saved as one NPZ file. '
                     'Uses a lot of RAM at high resolutions')
     resolution: EnumProperty(name='Processing resolution', items=[

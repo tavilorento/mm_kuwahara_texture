@@ -23,7 +23,21 @@ from .images import (source_problem, resolve_source, result_image, selected_imag
 
 ADDON_VERSION = '.'.join(str(part) for part in bl_info['version'])
 
+# GPU watchdog guard: res^2 * size^2 budget (2e9 allows e.g. 1024x32 and 4096x8,
+# and rejects extreme combinations such as 2048x32 / 4096x32 before launching).
+MAX_FILTER_WORK_UNITS = 2_000_000_000
+
 CAPTURED_BUFFERS = {}
+
+
+def workload_problem(res, size, pixel_count=None):
+    """Return an error string when a filter workload risks a GPU watchdog reset, else None."""
+    res, size = int(res), int(size)
+    pixels = res * res if pixel_count is None else int(pixel_count)
+    if pixels * size * size > MAX_FILTER_WORK_UNITS:
+        return (f'Filter workload too large (Process {res} x {res}, Size {size}); '
+                'exceeds GPU watchdog safety budget — lower Process resolution or Size')
+    return None
 
 
 def show_in_editor(context, image, fit):
@@ -48,6 +62,34 @@ def show_in_editor(context, image, fit):
         pass  # framing is only a convenience; never fail the filter because of it
 
 
+def _prune_unused_previews(keep_image=None, settings=None):
+    """Remove superseded/orphan preview images that have zero real users.
+
+    Never touches keep_image, settings pointers, images shown in an Image Editor,
+    or images referenced by materials/other datablocks (do_unlink=False guard).
+    """
+    protected = {keep_image} if keep_image is not None else set()
+    if settings is not None:
+        for attr in ('image', 'output_image', 'node_image'):
+            ref = getattr(settings, attr, None)
+            if ref is not None:
+                protected.add(ref)
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type != 'IMAGE_EDITOR':
+                continue
+            for space in area.spaces:
+                if space.type == 'IMAGE_EDITOR' and space.image is not None:
+                    protected.add(space.image)
+    for im in list(bpy.data.images):
+        if im in protected or not im.get('mm_kuwahara_preview') or im.users != 0:
+            continue
+        try:
+            bpy.data.images.remove(im, do_unlink=False)
+        except RuntimeError:
+            pass
+
+
 class MMK_OT_Filter(bpy.types.Operator):
     bl_idname = 'image.mm_kuwahara_filter'
     bl_label = 'Create filtered texture'
@@ -66,6 +108,12 @@ class MMK_OT_Filter(bpy.types.Operator):
         if problem:
             self.report({'ERROR'}, problem)
             return {'CANCELLED'}
+        res = int(settings.resolution)
+        output_res = res if settings.export_resolution == 'SAME' else int(settings.export_resolution)
+        work_error = workload_problem(res, settings.size)
+        if work_error:
+            self.report({'ERROR'}, work_error)
+            return {'CANCELLED'}
         width, height = source.size[:]
         CAPTURED_BUFFERS.clear()
         targets = []
@@ -78,8 +126,6 @@ class MMK_OT_Filter(bpy.types.Operator):
             viewport = gpu.state.viewport_get()
             blend = gpu.state.blend_get()
             depth = gpu.state.depth_test_get()
-            res = int(settings.resolution)
-            output_res = res if settings.export_resolution == 'SAME' else int(settings.export_resolution)
             wm.progress_begin(0, 4 + int(output_res != res))
             pixels = prepare_pixels(source)
             capture = {'source': pixels} if settings.capture_buffers else {}
@@ -122,8 +168,14 @@ class MMK_OT_Filter(bpy.types.Operator):
                 **filter_settings,'version':ADDON_VERSION,'byte_values_preserved':True})
             mark_generated(output, source)
             output.pack()
+            previous = settings.output_image
             settings.output_image = output
             settings.node_image = output
+            # Superseded results no longer get a permanent fake user: they stay
+            # alive while referenced by materials/users, but never force bloat
+            # into saved .blend files. The new result keeps fake_user=True.
+            if previous is not None and previous != output and previous.get('mm_kuwahara_settings'):
+                previous.use_fake_user = False
             if settings.capture_buffers:
                 metadata = {
                     'addon_version':ADDON_VERSION, 'blender_version':bpy.app.version_string,
@@ -164,7 +216,7 @@ class MMK_OT_Preview(bpy.types.Operator):
     bl_label = 'Preview filter'
     bl_description = ('Filter the middle of the texture with the current settings to check them quickly. '
                       'The preview image is temporary and the original stays unchanged')
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
@@ -178,6 +230,13 @@ class MMK_OT_Preview(bpy.types.Operator):
         if problem:
             self.report({'ERROR'}, problem)
             return {'CANCELLED'}
+        res = int(settings.resolution)
+        crop, regions = preview_plan(res, int(settings.preview_size))
+        pass_pixels = sum(w * h for (_, _, w, h) in regions)
+        work_error = workload_problem(res, settings.size, pass_pixels)
+        if work_error:
+            self.report({'ERROR'}, work_error)
+            return {'CANCELLED'}
         targets = []
         preview = None
         created = False
@@ -189,8 +248,6 @@ class MMK_OT_Preview(bpy.types.Operator):
             viewport = gpu.state.viewport_get()
             blend = gpu.state.blend_get()
             depth = gpu.state.depth_test_get()
-            res = int(settings.resolution)
-            crop, regions = preview_plan(res, int(settings.preview_size))
             color = source_texture(prepare_pixels(source))
             _, values = run_pipeline(color, res, res, settings, targets, regions=regions, read_rect=crop)
             if not np.isfinite(values).all():
@@ -221,6 +278,7 @@ class MMK_OT_Preview(bpy.types.Operator):
                 old.user_remap(preview)
                 bpy.data.images.remove(old)
                 preview.name = name
+            _prune_unused_previews(keep_image=preview, settings=settings)
             show_in_editor(context, preview, fit=False)
             self.report({'INFO'}, f'Preview of the middle {size} x {size} pixels at {res} x {res}')
             return {'FINISHED'}
@@ -249,18 +307,38 @@ class MMK_OT_ApplyToNodes(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        image = context.scene.mm_kuwahara.node_image
+        scene = getattr(context, 'scene', None)
+        settings = getattr(scene, 'mm_kuwahara', None)
+        image = getattr(settings, 'node_image', None) if settings is not None else None
         return bool(image and image.has_data and selected_image_nodes(context))
 
     def execute(self, context):
-        image = context.scene.mm_kuwahara.node_image
+        settings = getattr(context.scene, 'mm_kuwahara', None) if getattr(context, 'scene', None) else None
+        image = getattr(settings, 'node_image', None) if settings is not None else None
         nodes = selected_image_nodes(context)
         if image is None or not nodes:
             self.report({'ERROR'}, 'Select an Image Texture node and filter an image first')
             return {'CANCELLED'}
+        updated = 0
+        skipped = 0
         for node in nodes:
-            node.image = image
-        self.report({'INFO'}, f'Set {image.name} on {len(nodes)} node(s)')
+            if getattr(node, 'is_editable', True) is False:
+                skipped += 1
+                continue
+            try:
+                node.image = image
+            except RuntimeError:
+                # Linked library node trees or non-overridden linked nodes raise here.
+                skipped += 1
+                continue
+            updated += 1
+        if updated == 0:
+            self.report({'ERROR'}, f'Could not update any selected node ({skipped} non-editable)')
+            return {'CANCELLED'}
+        if skipped:
+            self.report({'WARNING'}, f'Set result on {updated} node(s); skipped {skipped} non-editable node(s)')
+        else:
+            self.report({'INFO'}, f'Set {image.name} on {updated} node(s)')
         return {'FINISHED'}
 
 
@@ -276,7 +354,7 @@ class MMK_OT_ExportPNG(bpy.types.Operator, ExportHelper):
     @classmethod
     def poll(cls, context):
         image = result_image(context)
-        return bool(image and image.has_data and not image.is_float)
+        return bool(image and image.has_data and not image.is_float and image.channels == 4)
 
     def invoke(self, context, event):
         settings = context.scene.mm_kuwahara
@@ -306,7 +384,7 @@ class MMK_OT_ExportPNG(bpy.types.Operator, ExportHelper):
             rgba = np.flipud(values).astype(np.uint8)
             filepath = bpy.path.abspath(bpy.path.ensure_ext(self.filepath, '.png'))
             write_lossless_rgba_png(filepath, rgba, self.compression,
-                                   srgb=image.colorspace_settings.name == 'sRGB')
+                                    srgb=image.colorspace_settings.name == 'sRGB')
             settings.png_compression = self.compression
             size_mib = os.path.getsize(filepath) / (1024*1024)
             self.report({'INFO'}, f'Saved lossless PNG ({size_mib:.2f} MiB)')

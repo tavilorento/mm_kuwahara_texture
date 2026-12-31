@@ -103,4 +103,36 @@ for image in list(bpy.data.images):
         image.use_fake_user = False
         bpy.data.images.remove(image)
 
+# --- Preview is an UNDO operator and keeps user_remap node remap working -------
+# (Blender disables ed.undo.poll() in --background, so verify registered UNDO
+# option + the user_remap contract here; interactive Ctrl+Z uses the same flag.)
+ops_mod = importlib.import_module(os.environ["ADDON_MODULE"] + ".operators")
+check("Preview operator declares REGISTER and UNDO",
+      set(ops_mod.MMK_OT_Preview.bl_options) >= {"REGISTER", "UNDO"})
+
+undo_src = bpy.data.images.new("undo_src", width=256, height=256, alpha=True, float_buffer=False)
+undo_src.pixels.foreach_set(noise[:256, :256].reshape(-1))
+undo_src.update()
+settings.image = undo_src
+settings.resolution = "256"
+settings.preview_size = "128"
+bpy.ops.image.mm_kuwahara_preview()
+undo_mat = bpy.data.materials.new("undo_mat")
+undo_node = undo_mat.node_tree.nodes.new("ShaderNodeTexImage")
+undo_node.image = next(im for im in previews() if images_mod.is_preview_of(im, undo_src))
+settings.preview_size = "256"
+bpy.ops.image.mm_kuwahara_preview()  # resize + user_remap contract under UNDO option
+check("Preview UNDO run still remaps material node on resize",
+      len(previews()) == 1 and undo_node.image is not None and undo_node.image == previews()[0]
+      and tuple(undo_node.image.size) == (256, 256))
+
+bpy.data.materials.remove(undo_mat)
+settings.output_image = None
+settings.node_image = None
+settings.image = None
+for im in list(bpy.data.images):
+    if im.name.startswith("undo_src") or im.get("mm_kuwahara_preview"):
+        im.use_fake_user = False
+        bpy.data.images.remove(im)
+
 print(f"\nALL {checks} CHECKS PASSED")
