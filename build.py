@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,9 @@ SKIP_SUFFIXES = {".pyc", ".pyo"}
 SKIP_NAMES = {".DS_Store", "Thumbs.db"}
 BLENDER_FALLBACKS = ("/usr/bin/blender", "/usr/local/bin/blender", "/opt/blender/blender")
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)  # fixed, so the same files give the same zip
+PLAIN_TESTS_TIMEOUT = 600        # whole plain suite (tests/plain/_run_all.py)
+PLAIN_FILE_TIMEOUT = 120         # one plain test file inside _run_all.py
+INSTALL_TIMEOUT = 300            # extension install / repo index generation
 
 
 def step(title):
@@ -163,10 +167,41 @@ def exclude_patterns(addon):
     return [pattern.strip("/") for pattern in build.get("paths_exclude_pattern", [])]
 
 
+def run_process(command, env=None, timeout=INSTALL_TIMEOUT):
+    """Run a subprocess in its own session; kill the group on timeout.
+
+    Killing only the direct child on timeout leaves children holding the
+    stdout pipe open, which deadlocks communicate(). A process group kill
+    plus reap avoids both surviving children and pipe deadlocks.
+    Returns (exit_code, combined_output, timed_out).
+    """
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    timed_out = False
+    try:
+        out, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (AttributeError, ProcessLookupError, PermissionError):
+            try:
+                process.kill()
+            except OSError:
+                pass
+        out, _ = process.communicate(timeout=30)
+    code = 124 if timed_out else process.returncode
+    return code, (out or b"").decode(errors="replace"), timed_out
+
+
 def is_excluded(relative, patterns):
     parts = relative.split("/")
 
     if any(part in SKIP_DIRS for part in parts[:-1]) or parts[-1] in SKIP_NAMES:
+        return True
+
+    # Never ship updater state/staging folders such as <addon>_updater/.
+    if any(fnmatch.fnmatch(part, "*_updater") for part in parts[:-1]):
         return True
 
     if Path(parts[-1]).suffix in SKIP_SUFFIXES:
@@ -185,17 +220,25 @@ def collect_files(addon):
     prefix = f"{addon.id}/" if addon.kind == "legacy" else ""
     files = []
 
-    for path in sorted(addon.path.rglob("*")):
-        if path.is_file():
+    for dirpath, dirnames, filenames in os.walk(addon.path, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames
+                             if not (Path(dirpath) / d).is_symlink())
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if path.is_symlink() or not path.is_file():
+                continue
             relative = path.relative_to(addon.path).as_posix()
 
             if not is_excluded(relative, patterns):
                 files.append((path, prefix + relative))
 
+    files.sort(key=lambda pair: pair[1])
+
     # The license travels with the add-on (the GPL expects it).
     top_level = [name.removeprefix(prefix) for _, name in files if "/" not in name.removeprefix(prefix)]
     has_license = any(name.upper().startswith("LICENSE") for name in top_level)
-    licenses = sorted(ROOT.glob("LICENSE*"))
+    licenses = [p for p in sorted(ROOT.glob("LICENSE*"))
+                if p.is_file() and not p.is_symlink()]
 
     if licenses and not has_license:
         files.append((licenses[0], prefix + licenses[0].name))
@@ -235,7 +278,12 @@ def run_plain_tests():
         print("No tests/plain/_run_all.py, skipping")
         return
 
-    if subprocess.run([sys.executable, str(runner)]).returncode:
+    try:
+        result = subprocess.run([sys.executable, str(runner)], timeout=PLAIN_TESTS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        fail(f"plain tests timed out after {PLAIN_TESTS_TIMEOUT} s")
+
+    if result.returncode:
         fail("plain tests failed")
 
 
@@ -293,11 +341,12 @@ def prepare_blender(addon, zip_path, blender, work):
         unpack_legacy(zip_path, work / "scripts" / "addons")
         return env, work / "scripts" / "addons" / addon.id
 
-    command = [blender, "--command", "extension", "install-file", "-r", "user_default", str(zip_path)]
-    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    command = [blender, "--background", "--factory-startup",
+               "--command", "extension", "install-file", "-r", "user_default", str(zip_path)]
+    code, output, timed_out = run_process(command, env=env, timeout=INSTALL_TIMEOUT)
 
-    if result.returncode:
-        print((result.stdout + result.stderr)[-2500:])
+    if code != 0 or timed_out:
+        print(output[-2500:])
         fail("Blender could not install the built extension (see above)")
 
     return env, work / "extensions" / "user_default" / addon.id
@@ -325,7 +374,7 @@ def run_blender_tests(addon, zip_path, blender, headless, timeout):
         for test in tests:
             result_file = work / f"{test.stem}.json"
             env["ADDON_RESULT"] = str(result_file)
-            command = [blender]
+            command = [blender, "--factory-startup", "--python-exit-code", "1"]
 
             if headless:
                 command.append("--background")
@@ -334,24 +383,33 @@ def run_blender_tests(addon, zip_path, blender, headless, timeout):
             print(f"\n--- {test.name}")
             started = time.time()
 
-            try:
-                process = subprocess.run(command, env=env, timeout=timeout,
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                log, code = process.stdout, process.returncode
-            except subprocess.TimeoutExpired as error:
-                log = error.stdout or ""
-                log = log.decode(errors="replace") if isinstance(log, bytes) else log
+            code, log, timed_out = run_process(command, env=env, timeout=timeout)
+            if timed_out:
                 print(log[-1500:])
                 results.append((test.name, "failed", 0, f"Timed out after {timeout} s"))
                 continue
 
             if result_file.exists():
-                data = json.loads(result_file.read_text(encoding="utf-8"))
-                status, passes, error = data["status"], data["passes"], data["error"]
+                try:
+                    data = json.loads(result_file.read_text(encoding="utf-8"))
+                    status, passes, error = data["status"], data["passes"], data["error"]
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    status, passes, error = "failed", 0, f"Invalid result JSON: {exc}"
             else:
                 status, passes, error = "failed", 0, f"Blender ended without a result (exit code {code})"
 
-            if status != "passed":
+            # A pass requires BOTH exit code 0 and status == "passed". Never
+            # trust a stale/partial result file after a crash or bad exit code.
+            if code != 0:
+                if status != "failed":
+                    extra = f"Blender exited with non-zero code {code}"
+                    error = f"{error}\n{extra}" if error else extra
+                status = "failed"
+            elif status not in ("passed", "skipped"):
+                error = error or f"Unexpected test status {status!r}"
+                status = "failed"
+
+            if status not in ("passed", "skipped") or code != 0:
                 print(log[-2500:])
             else:
                 # A passing test can still say something: lines it prints as "INFO: ..."
@@ -367,11 +425,11 @@ def run_blender_tests(addon, zip_path, blender, headless, timeout):
     print()
 
     for name, status, passes, error in results:
-        lines = error.strip().splitlines()
+        lines = (error or "").strip().splitlines()
         detail = f"{passes} checks" if status == "passed" else (lines[-1] if lines else "")
         print(f"{status:8} {name}  {detail}")
 
-    if any(status == "failed" for _, status, _, _ in results):
+    if any(status not in ("passed", "skipped") for _, status, _, _ in results):
         fail("Blender tests failed")
 
     skipped = [name for name, status, _, _ in results if status == "skipped"]
@@ -403,16 +461,18 @@ def write_repo(addon, zip_path, blender):
     shutil.rmtree(repo, ignore_errors=True)
     repo.mkdir(parents=True)
     shutil.copy2(zip_path, repo / zip_path.name)
-    command = [blender, "--command", "extension", "server-generate", "--repo-dir", str(repo)]
+    command = [blender, "--background", "--factory-startup",
+               "--command", "extension", "server-generate", "--repo-dir", str(repo)]
     work = Path(tempfile.mkdtemp(prefix=f"{addon.id}-repo-"))
 
     try:
-        result = subprocess.run(command, env=isolated_env(work), capture_output=True, text=True)
+        code, output, timed_out = run_process(
+            command, env=isolated_env(work), timeout=INSTALL_TIMEOUT)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    if result.returncode or not (repo / "index.json").exists():
-        print((result.stdout + result.stderr)[-2500:])
+    if code != 0 or timed_out or not (repo / "index.json").exists():
+        print(output[-2500:])
         fail("could not generate the repository (check: blender --command extension server-generate --help)")
 
     print(f"Wrote {repo.relative_to(ROOT)}/ (host this folder; users add its index.json URL in Blender)")
