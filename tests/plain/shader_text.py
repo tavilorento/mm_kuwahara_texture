@@ -27,11 +27,11 @@ PART_HASHES = {
     "TENSOR_GLSL": "205c667814d943aff746d633f20c2956b05dacc45095e56902b7722e18f66ae9",
     "KUWAHARA_GLSL": "2b9b4ba318d75b9b373aa19cc0ba810c39c991bff8bf17eff17911d5838c0af5",
     "SAMPLING_GLSL": "19b2bf4159e716c863dbafac827ea0e5f881a084a7cf2241576b697d60ea1793",
-    "BLUR_GLSL": "ac99a7c7f8d9379bcc14b7a3aaf3b4365302d7b9107cb6d27014079221b4af13",
+    "BLUR_GLSL": "8fefc392895136d97b0a869b6ce7f321a37f375c48b7307d561c5254a3446816",
 }
 STAGE_HASHES = {
     "tensor": "24ac6d115304b1a44577e37d894b22b8dbced0da74066c7334031850a9ce2dd2",
-    "blur": "2e6042c9b26438394422e37ed32685bc35012e13141bc83a88a1445d4d887bd8",
+    "blur": "66a6b56e95b8f7615a612830acf00e0b29057aadca69fa725713778cec8a1b70",
     "filter": "6a840985ab3d476f7994c1a05ef3a0e1fecf8a7717089577d664a3b89af21833",
     "export": "4e326bba6e1b899d9aa04908e14dd88bb623ff1394c0b1e37faa6b3dc58ba21a",
 }
@@ -81,14 +81,26 @@ for stage, expected in STAGE_HASHES.items():
     print("ok: fragment source of", stage, "is unchanged")
 
 # Windows line endings in a checkout must load the same text.
+# Simulate CRLF via monkeypatched read_bytes so the real tracked shader is never written.
 shader = ROOT / "mm_kuwahara_texture" / "shaders" / "blur.glsl"
 original = shader.read_bytes()
-shader.write_bytes(original.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+original_read_bytes = Path.read_bytes
+
+
+def fake_read_bytes(path_obj, *args, **kwargs):
+    data = original_read_bytes(path_obj, *args, **kwargs)
+    if path_obj.resolve() == shader.resolve():
+        return data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    return data
+
+
+Path.read_bytes = fake_read_bytes
 try:
     assert "\r" not in addon.engine.load_glsl("blur.glsl"), "CRLF is not normalized"
 finally:
-    shader.write_bytes(original)
-print("ok: CRLF checkouts load without carriage returns")
+    Path.read_bytes = original_read_bytes
+assert shader.read_bytes() == original, "blur.glsl on disk must not be modified"
+print("ok: CRLF checkouts load without carriage returns (source file untouched)")
 
 # Every shader file is used, and nothing else sits in the folder.
 used = set(FILES.values())

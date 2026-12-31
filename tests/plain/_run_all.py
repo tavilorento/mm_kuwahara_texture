@@ -16,7 +16,13 @@ tests = sorted(path for path in here.glob("*.py") if not path.name.startswith("_
 failed = []
 
 for path in tests:
-    result = subprocess.run([sys.executable, str(path)], capture_output=True, text=True)
+    try:
+        result = subprocess.run([sys.executable, str(path)], capture_output=True,
+                                text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        failed.append(path.name)
+        print(f"FAIL  {path.name} (timed out after 120 s)")
+        continue
     last = (result.stdout.strip().splitlines() or ["(no output)"])[-1]
 
     if result.returncode:

@@ -96,16 +96,24 @@ def main():
         result["status"] = "failed"
         result["error"] = traceback.format_exc()[-3000:]
         traceback.print_exc()
-    finally:
-        with open(result_path, "w", encoding="utf-8") as handle:
-            json.dump(result, handle)
 
-        if not bpy.app.background:
-            bpy.ops.wm.quit_blender()
+    with open(result_path, "w", encoding="utf-8") as handle:
+        json.dump(result, handle)
+
+    if not bpy.app.background:
+        bpy.ops.wm.quit_blender()
+
+    return result["status"] in ("passed", "skipped")
+
+
+def _timer_main():
+    main()
+    return None  # one-shot timer: returning a number would reschedule it
 
 
 if bpy.app.background:
-    main()
+    if not main():
+        sys.exit(1)
 else:
     # Let the window finish opening first.
-    bpy.app.timers.register(main, first_interval=1.0)
+    bpy.app.timers.register(_timer_main, first_interval=1.0)

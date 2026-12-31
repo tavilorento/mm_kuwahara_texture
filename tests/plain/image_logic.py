@@ -1,5 +1,6 @@
 """Byte-input rounding and the PNG writer, without Blender. Needs numpy."""
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -131,5 +132,61 @@ with tempfile.TemporaryDirectory() as folder:
         check(f"{label}: nothing written", not target.exists())
     check("a failed write leaves no temporary files",
           not [name for name in os.listdir(folder) if name.endswith(".tmp")])
+
+# --- gAMA chunk on Non-Color and untouched pixel bytes ------------------------
+def raw_chunks(path):
+    data = Path(path).read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, out = 8, []
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos:pos + 4])
+        kind = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + length]
+        out.append((kind, body))
+        pos += 12 + length
+    return out
+
+
+with tempfile.TemporaryDirectory() as folder:
+    folder = Path(folder)
+    srgb_path = folder / "tagged_srgb.png"
+    raw_path = folder / "linear_raw.png"
+    addon.engine.write_lossless_rgba_png(srgb_path, noise, 80, srgb=True)
+    addon.engine.write_lossless_rgba_png(raw_path, noise, 80, srgb=False)
+
+    srgb_chunks = raw_chunks(srgb_path)
+    raw_chunks_list = raw_chunks(raw_path)
+    srgb_kinds = [k for k, _ in srgb_chunks]
+    raw_kinds = [k for k, _ in raw_chunks_list]
+    check("sRGB PNG carries sRGB and no gAMA chunk",
+          b"sRGB" in srgb_kinds and b"gAMA" not in srgb_kinds)
+    check("Non-Color PNG has gAMA (gamma 1.0) immediately after IHDR and no sRGB",
+          raw_kinds[0] == b"IHDR" and raw_kinds[1] == b"gAMA"
+          and raw_chunks_list[1][1] == struct.pack(">I", 100000) and b"sRGB" not in raw_kinds)
+    _, decoded_srgb = decode_png(srgb_path)
+    _, decoded_raw = decode_png(raw_path)
+    check("gAMA chunk does not change decoded RGBA8 bytes",
+          np.array_equal(decoded_srgb, noise) and np.array_equal(decoded_raw, noise)
+          and np.array_equal(decoded_srgb, decoded_raw))
+    idat_srgb = b"".join(b for k, b in srgb_chunks if k == b"IDAT")
+    idat_raw = b"".join(b for k, b in raw_chunks_list if k == b"IDAT")
+    check("sRGB and Non-Color files have byte-identical compressed IDAT payload",
+          idat_srgb == idat_raw)
+
+    # --- file permissions: umask default for new files, preserve existing ----
+    old_umask = os.umask(0o022)
+    try:
+        perm_path = folder / "perm.png"
+        addon.engine.write_lossless_rgba_png(perm_path, flat, 80)
+        check("new PNG gets 0o644 under umask 0o022",
+              stat.S_IMODE(os.stat(perm_path).st_mode) == 0o644)
+        os.chmod(perm_path, 0o640)
+        addon.engine.write_lossless_rgba_png(perm_path, gradient, 80)
+        check("overwritten PNG keeps an existing regular file's 0o640 mode",
+              stat.S_IMODE(os.stat(perm_path).st_mode) == 0o640)
+        check("overwritten PNG still contains the new pixels",
+              np.array_equal(decode_png(perm_path)[1], gradient))
+    finally:
+        os.umask(old_umask)
 
 print(f"\nALL {checks} IMAGE LOGIC CHECKS PASSED")

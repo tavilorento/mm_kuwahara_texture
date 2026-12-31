@@ -4,6 +4,7 @@
 # The GPU pipeline: shaders, passes, preview planning and the PNG writer. No panels or operators here.
 
 import os
+import stat
 import struct
 import tempfile
 import zlib
@@ -83,6 +84,22 @@ def material_maker_byte_input(pixels):
 
 
 
+def replacement_file_mode(filepath):
+    """Mode for a file replacing `filepath`: keep an existing regular file's mode,
+    otherwise use the process umask default (0o666 & ~umask)."""
+    try:
+        st = os.stat(filepath)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISREG(st.st_mode):
+        return stat.S_IMODE(st.st_mode)
+    mask = os.umask(0)
+    try:
+        return 0o666 & ~mask
+    finally:
+        os.umask(mask)
+
+
 def write_lossless_rgba_png(filepath, rgba, compression=100, srgb=True):
     """Save exact top-first RGBA8 bytes using adaptive PNG row filters.
 
@@ -117,6 +134,10 @@ def write_lossless_rgba_png(filepath, rgba, compression=100, srgb=True):
             chunk(handle, b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
             if srgb:
                 chunk(handle, b'sRGB', b'\x00')
+            else:
+                # Linear/gamma-1.0 tag for Non-Color/Raw data so decoders do not
+                # assume sRGB for an untagged PNG. Pixel bytes are unaffected.
+                chunk(handle, b'gAMA', struct.pack('>I', 100000))
             previous = np.zeros(width * 4, dtype=np.int16)
             for row in rgba:
                 current = row.reshape(-1).astype(np.int16)
@@ -146,6 +167,7 @@ def write_lossless_rgba_png(filepath, rgba, compression=100, srgb=True):
             if data:
                 chunk(handle, b'IDAT', data)
             chunk(handle, b'IEND', b'')
+        os.chmod(temporary_path, replacement_file_mode(filepath))
         os.replace(temporary_path, filepath)
         temporary_path = None
     finally:
@@ -164,19 +186,37 @@ def image_rgba(image):
     return values.reshape(height,width,4)
 
 
+_WARNED_SET_UNIFORM = set()
+
+
+def _warn_set_uniform_once(method, name, exc):
+    key = (method, name, str(exc))
+    if key not in _WARNED_SET_UNIFORM:
+        _WARNED_SET_UNIFORM.add(key)
+        print(f"MM Kuwahara warning: {method}('{name}') failed: {exc}")
+
+
 def set_uniform(shader, method, name, value):
     """Set a shader uniform. Some drivers optimize unused uniforms out of each stage."""
     try:
-        getattr(shader,method)(name,value)
-    except ValueError:
-        pass
+        getattr(shader, method)(name, value)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        if 'not found' in msg or 'unknown' in msg or 'optimiz' in msg:
+            return
+        _warn_set_uniform_once(method, name, exc)
+    except TypeError as exc:
+        _warn_set_uniform_once(method, name, exc)
+        raise
 
 
 def prepare_pixels(source):
     """Source pixels as Material Maker sees them: half-truncated, top row first."""
     if source.alpha_mode == 'PREMUL':
         raise ValueError('Use Straight alpha for this first version')
-    pixels = material_maker_byte_input(image_rgba(source))
+    pixels = image_rgba(source)
+    u32 = pixels.view(np.uint32)
+    u32 &= np.uint32(0xFFFFE000)
     # Run the original functions in Material Maker's logical top-first
     # coordinates. This aligns vertical sampling/accumulation order,
     # not just the final displayed orientation.
@@ -196,8 +236,9 @@ PASSES = (('tensor',(0.0,0.0)),('blur',(1.0,0.0)),('blur',(0.0,1.0)),('filter',(
 def run_pipeline(color, res, output_res, settings, targets, regions=None, read_rect=None, on_pass=None):
     """Run the GPU passes on `color`; return (last texture, pixels read from read_rect).
 
-    Every offscreen buffer created is added to `targets`, so the caller can free them
-    even when a pass fails. `regions` limits each of the four filter passes to a
+    Every live offscreen buffer is in `targets`, so the caller can free them
+    even when a pass fails; superseded pass targets are freed as soon as the next
+    pass has consumed them. `regions` limits each of the four filter passes to a
     rectangle (x, y, w, h); None runs them over the whole frame. `read_rect` reads
     that rectangle of the last pass straight from the GPU instead of the whole frame.
     `on_pass(index, texture)` is called after every pass.
@@ -208,6 +249,7 @@ def run_pipeline(color, res, output_res, settings, targets, regions=None, read_r
         shaders['export'] = make_shader('export')
         passes.append(('export',(0.0,0.0)))
     tensor = color  # Dummy binding on first pass; not read by tensor shader.
+    prev_target = None
     read_values = None
     gpu.state.blend_set('NONE')
     gpu.state.depth_test_set('NONE')
@@ -245,6 +287,10 @@ def run_pipeline(color, res, output_res, settings, targets, regions=None, read_r
         tensor = target.texture_color
         if on_pass is not None:
             on_pass(index, tensor)
+        if prev_target is not None:
+            prev_target.free()
+            targets.remove(prev_target)
+        prev_target = target
     return tensor, read_values
 
 

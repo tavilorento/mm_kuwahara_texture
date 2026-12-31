@@ -16,6 +16,11 @@ class MMK_PT_Panel(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = 'MM Kuwahara'
 
+    @classmethod
+    def poll(cls, context):
+        space = getattr(context, 'space_data', None)
+        return getattr(space, 'mode', 'VIEW') != 'UV'
+
     def draw(self, context):
         layout = self.layout
         s = context.scene.mm_kuwahara
