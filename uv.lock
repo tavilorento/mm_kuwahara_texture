@@ -8,7 +8,7 @@ resolution-markers = [
 
 [[package]]
 name = "mm-kuwahara-texture"
-version = "0.0.0"
+version = "1.1.4"
 source = { virtual = "." }
 
 [package.dev-dependencies]
